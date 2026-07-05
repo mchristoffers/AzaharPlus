@@ -109,15 +109,17 @@ jobs:
             echo "Merge conflict."
             CONFLICTS=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
             BRANCH="sync/$TAG"
-            git checkout -b "$BRANCH"
             git add -A
             git commit --no-edit -m "WIP: merge Azahar $TAG (unresolved conflicts)"
+            git branch -f "$BRANCH"
+            git checkout "$BRANCH"
             echo "status=conflict" >> "$GITHUB_OUTPUT"
             if [ "${DRY:-false}" = "true" ]; then
               echo "dry-run: conflict detected, not pushing PR."
               exit 1
             fi
             git push origin "$BRANCH" --force
+            gh pr view "$BRANCH" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
             gh pr create -R "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
               --title "Sync Azahar $TAG — merge conflicts" \
               --body "$(printf 'Automated merge of Azahar \`%s\` into \`main\` hit conflicts.\n\n**Conflicted files:**\n%s\n\nResolve locally and merge this PR. The release pipeline builds on the next trigger once \`mc-%s\` does not yet exist.' "$TAG" "$CONFLICTS" "$TAG")"
@@ -187,7 +189,16 @@ jobs:
         run: |
           set -euo pipefail
           ls -la artifacts
+          shopt -s nullglob
+          FILES=(artifacts/*.apk artifacts/*.aab)
+          shopt -u nullglob
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "No APK/AAB artifacts found to release"; exit 1
+          fi
           NOTES=$(printf 'Automated build of Azahar [%s](https://github.com/%s/releases/tag/%s) with custom features.' "$TAG" "$AZAHAR_REPO" "$TAG")
-          gh release create "$REL" -R "$GITHUB_REPOSITORY" \
-            --title "$REL" --notes "$NOTES" \
-            artifacts/*.apk artifacts/*.aab
+          if gh release view "$REL" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$REL" "${FILES[@]}" --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$REL" -R "$GITHUB_REPOSITORY" \
+              --title "$REL" --notes "$NOTES" "${FILES[@]}"
+          fi
