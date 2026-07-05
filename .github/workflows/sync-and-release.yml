@@ -1,0 +1,193 @@
+name: sync-and-release
+
+on:
+  schedule:
+    - cron: "0 6 * * *"   # daily at 06:00 UTC
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Merge on a scratch branch and report only; no push/tag/release"
+        type: boolean
+        default: false
+      include_prereleases:
+        description: "Also consider Azahar alpha/pre-releases"
+        type: boolean
+        default: false
+
+concurrency:
+  group: sync-and-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  AZAHAR_REPO: azahar-emu/azahar
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.decide.outputs.should_run }}
+      azahar_tag: ${{ steps.decide.outputs.azahar_tag }}
+      release_name: ${{ steps.decide.outputs.release_name }}
+    steps:
+      - name: Determine latest Azahar release
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INCLUDE_PRE: ${{ inputs.include_prereleases }}
+        run: |
+          set -euo pipefail
+          if [ "${INCLUDE_PRE:-false}" = "true" ]; then
+            TAG=$(gh release list -R "$AZAHAR_REPO" -L 30 --json tagName,isPrerelease,isDraft \
+              --jq 'map(select(.isDraft|not)) | .[0].tagName // ""')
+          else
+            TAG=$(gh release list -R "$AZAHAR_REPO" -L 30 --json tagName,isPrerelease,isDraft \
+              --jq 'map(select(.isDraft|not) | select(.isPrerelease|not)) | .[0].tagName // ""')
+          fi
+          if [ -z "$TAG" ]; then
+            echo "No qualifying Azahar release found"
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          REL="mc-$TAG"
+          echo "azahar_tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "release_name=$REL" >> "$GITHUB_OUTPUT"
+          if gh release view "$REL" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$REL already released; nothing to do"
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New Azahar release $TAG -> will build $REL"
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  sync:
+    needs: detect
+    if: ${{ needs.detect.outputs.should_run == 'true' }}
+    runs-on: ubuntu-latest
+    outputs:
+      status: ${{ steps.merge.outputs.status }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Configure git identity
+        run: |
+          git config user.name "azahar-sync-bot"
+          git config user.email "actions@users.noreply.github.com"
+      - name: Fetch Azahar release tag
+        env:
+          TAG: ${{ needs.detect.outputs.azahar_tag }}
+        run: |
+          set -euo pipefail
+          git remote add azahar "https://github.com/${AZAHAR_REPO}.git" 2>/dev/null || \
+            git remote set-url azahar "https://github.com/${AZAHAR_REPO}.git"
+          git fetch azahar tag "$TAG" --no-tags
+      - name: Merge Azahar release into main
+        id: merge
+        env:
+          TAG: ${{ needs.detect.outputs.azahar_tag }}
+          REL: ${{ needs.detect.outputs.release_name }}
+          DRY: ${{ inputs.dry_run }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          if git merge --no-edit "$TAG"; then
+            echo "Merge clean."
+            echo "status=clean" >> "$GITHUB_OUTPUT"
+            if [ "${DRY:-false}" = "true" ]; then
+              echo "dry-run: not pushing main/tag."
+              exit 0
+            fi
+            git push origin main
+            git tag -a "$REL" -m "Azahar $TAG + custom features"
+            git push origin "$REL"
+          else
+            echo "Merge conflict."
+            CONFLICTS=$(git diff --name-only --diff-filter=U | sed 's/^/- /')
+            BRANCH="sync/$TAG"
+            git checkout -b "$BRANCH"
+            git add -A
+            git commit --no-edit -m "WIP: merge Azahar $TAG (unresolved conflicts)"
+            echo "status=conflict" >> "$GITHUB_OUTPUT"
+            if [ "${DRY:-false}" = "true" ]; then
+              echo "dry-run: conflict detected, not pushing PR."
+              exit 1
+            fi
+            git push origin "$BRANCH" --force
+            gh pr create -R "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+              --title "Sync Azahar $TAG — merge conflicts" \
+              --body "$(printf 'Automated merge of Azahar \`%s\` into \`main\` hit conflicts.\n\n**Conflicted files:**\n%s\n\nResolve locally and merge this PR. The release pipeline builds on the next trigger once \`mc-%s\` does not yet exist.' "$TAG" "$CONFLICTS" "$TAG")"
+            exit 1
+          fi
+
+  build:
+    needs: [detect, sync]
+    if: ${{ needs.sync.outputs.status == 'clean' && inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: time_macros
+      OS: android
+      TARGET: universal
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.detect.outputs.release_name }}
+          submodules: recursive
+      - name: Set up cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ${{ env.CCACHE_DIR }}
+          key: ${{ runner.os }}-android-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-android-
+      - name: Deps
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install ccache apksigner -y
+      - name: Build
+        run: JAVA_HOME=$JAVA_HOME_17_X64 ./.ci/android.sh
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+      - name: Pack
+        run: ../../../.ci/pack.sh
+        working-directory: src/android/app
+        env:
+          UNPACKED: 1
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-artifacts
+          path: src/android/app/artifacts/
+
+  release:
+    needs: [detect, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: android-artifacts
+          path: artifacts
+      - name: Create GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL: ${{ needs.detect.outputs.release_name }}
+          TAG: ${{ needs.detect.outputs.azahar_tag }}
+        run: |
+          set -euo pipefail
+          ls -la artifacts
+          NOTES=$(printf 'Automated build of Azahar [%s](https://github.com/%s/releases/tag/%s) with custom features.' "$TAG" "$AZAHAR_REPO" "$TAG")
+          gh release create "$REL" -R "$GITHUB_REPOSITORY" \
+            --title "$REL" --notes "$NOTES" \
+            artifacts/*.apk artifacts/*.aab
